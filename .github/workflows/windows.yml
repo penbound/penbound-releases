@@ -1,0 +1,48 @@
+name: Windows release check
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z)
+        required: true
+        type: string
+      production:
+        description: Require trusted signature and update metadata
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate Windows assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PRODUCTION: ${{ inputs.production }}
+          PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version' }
+          $version = $env:TAG.Substring(1)
+          $exe = "Penbound-Setup-$version-x64.exe"
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY -p $exe -p "$exe.sha256" -p "$exe.blockmap"
+          if ($LASTEXITCODE -or (Get-Item "$exe.blockmap").Length -lt 1) { throw 'Missing assets' }
+          $hash = (Get-FileHash $exe).Hash
+          if ((Get-Content "$exe.sha256" -Raw).Trim() -ne "$hash  $exe") { throw 'Checksum mismatch' }
+          if ($env:PRODUCTION -eq 'true') {
+            if (!$env:PUBLISHER -or $env:PUBLISHER -match 'Test Signing') { throw 'Configure WINDOWS_PUBLISHER' }
+            $sig = Get-AuthenticodeSignature $exe
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -cne $env:PUBLISHER) { throw 'Untrusted publisher' }
+            gh release download $env:TAG --repo $env:GITHUB_REPOSITORY -p latest.yml
+            if ($LASTEXITCODE) { throw 'No update manifest' }
+            $manifest = Get-Content latest.yml
+            $sha = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $exe -Algorithm SHA512).Hash))
+            foreach ($line in @("version: $version","path: $exe","sha512: $sha")) {
+              if ($manifest -cnotcontains $line) { throw 'Update manifest mismatch' }
+            }
+          }
+          Write-Host "Verified $exe ($hash)"
